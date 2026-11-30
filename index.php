@@ -286,7 +286,7 @@ if ($shouldRun) {
                     'suite' => 'hostboy-v1', 'requestId' => $requestId, 'hashMs' => $hashMs,
                     'diskMs' => $diskMs, 'memoryLimitBytes' => memoryLimitBytes(), 'availableParallelism' => null,
                     'mysqlStatus' => $mysqlMetrics['mysqlStatus'], 'mysqlQueryMs' => $mysqlMetrics['mysqlQueryMs'],
-                    'actionReservationId' => $actionReservationId, 'actions' => $actions,
+                    'actionReservationId' => $actionReservationId, 'actions' => (object) $actions,
                 ], JSON_THROW_ON_ERROR);
                 $context = stream_context_create(['http' => [
                     'method' => 'POST',
