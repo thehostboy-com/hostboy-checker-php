@@ -1,0 +1,22 @@
+name: Deploy checker to SFTP targets
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(vars.SFTP_DEPLOY_TARGETS_JSON || '[{"id":"none","name":"No SFTP targets configured"}]') }}
+    name: Deploy configured SFTP target
+    uses: ./.github/workflows/_deploy-sftp-target.yml
+    with:
+      target_id: ${{ matrix.target.id }}
+      target_name: ${{ matrix.target.name }}
+    secrets: inherit

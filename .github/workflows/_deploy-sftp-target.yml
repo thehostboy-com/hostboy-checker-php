@@ -1,0 +1,69 @@
+name: Reusable SFTP deployment
+
+on:
+  workflow_call:
+    inputs:
+      target_id:
+        description: Uppercase secret-name suffix for the deployment target
+        required: true
+        type: string
+      target_name:
+        description: Public display name for this deployment target
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    if: ${{ inputs.target_id != 'none' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    name: SFTP · ${{ inputs.target_name }}
+    steps:
+      - name: Check out the selected revision
+        uses: actions/checkout@v4
+
+      - name: Upload checker files over pinned SFTP
+        shell: bash
+        env:
+          TARGET_ID: ${{ inputs.target_id }}
+          SFTP_HOST: ${{ secrets[format('DEPLOY_{0}_SFTP_HOST', inputs.target_id)] }}
+          SFTP_PORT: ${{ secrets[format('DEPLOY_{0}_SFTP_PORT', inputs.target_id)] }}
+          SFTP_USERNAME: ${{ secrets[format('DEPLOY_{0}_SFTP_USERNAME', inputs.target_id)] }}
+          SFTP_PRIVATE_KEY: ${{ secrets[format('DEPLOY_{0}_SFTP_PRIVATE_KEY', inputs.target_id)] }}
+          SFTP_KNOWN_HOSTS: ${{ secrets[format('DEPLOY_{0}_SFTP_KNOWN_HOSTS', inputs.target_id)] }}
+          SFTP_REMOTE_PATH: ${{ secrets[format('DEPLOY_{0}_SFTP_REMOTE_PATH', inputs.target_id)] }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_ID" =~ ^[A-Z0-9_]{1,32}$ ]]
+          [[ -n "$SFTP_HOST" && -n "$SFTP_USERNAME" && -n "$SFTP_PRIVATE_KEY" && -n "$SFTP_KNOWN_HOSTS" && -n "$SFTP_REMOTE_PATH" ]]
+          if [[ ! "$SFTP_PORT" =~ ^[0-9]{1,5}$ ]] || (( SFTP_PORT < 1 || SFTP_PORT > 65535 )); then
+            echo "SFTP port must be an integer from 1 to 65535" >&2
+            exit 1
+          fi
+          [[ "$SFTP_HOST" =~ ^[A-Za-z0-9.-]+$ ]]
+          [[ "$SFTP_USERNAME" =~ ^[A-Za-z0-9._@+-]+$ ]]
+          [[ "$SFTP_REMOTE_PATH" =~ ^/?[A-Za-z0-9._/-]+$ ]]
+          [[ "$SFTP_REMOTE_PATH" != *..* ]]
+
+          umask 077
+          key_file="$(mktemp "$RUNNER_TEMP/sftp-key.XXXXXX")"
+          known_hosts_file="$(mktemp "$RUNNER_TEMP/sftp-known-hosts.XXXXXX")"
+          batch_file="$(mktemp "$RUNNER_TEMP/sftp-batch.XXXXXX")"
+          trap 'rm -f "$key_file" "$known_hosts_file" "$batch_file"' EXIT
+          printf '%s\n' "$SFTP_PRIVATE_KEY" > "$key_file"
+          printf '%s\n' "$SFTP_KNOWN_HOSTS" > "$known_hosts_file"
+          printf 'cd %s\nput index.php\nput version.txt\n-mkdir assets\ncd assets\nput assets/hostboy-checker-mascot.png\n' "$SFTP_REMOTE_PATH" > "$batch_file"
+
+          sftp \
+            -oBatchMode=yes \
+            -oIdentitiesOnly=yes \
+            -oStrictHostKeyChecking=yes \
+            -oUserKnownHostsFile="$known_hosts_file" \
+            -oConnectTimeout=20 \
+            -P "$SFTP_PORT" \
+            -i "$key_file" \
+            -b "$batch_file" \
+            "$SFTP_USERNAME@$SFTP_HOST"
