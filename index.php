@@ -337,6 +337,38 @@ if ($shouldRun) {
 $state = $lastRun();
 $lastTimestamp = (int) ($state['startedAt'] ?? 0);
 $lastMetrics = is_array($state['metrics'] ?? null) ? $state['metrics'] : null;
+$latestReportUrl = preg_replace('~/reports$~', '/reports/latest', (string) $config['reportUrl']);
+if (is_string($latestReportUrl) && $latestReportUrl !== $config['reportUrl']) {
+    $latestContext = stream_context_create(['http' => [
+        'method' => 'GET',
+        'header' => "Authorization: Bearer {$config['checkerKey']}\r\nAccept: application/json\r\n",
+        'timeout' => 4,
+        'follow_location' => 0,
+        'ignore_errors' => true,
+    ]]);
+    $latestResponse = @file_get_contents($latestReportUrl, false, $latestContext, 0, 32769);
+    $latestHeaders = $http_response_header ?? [];
+    if (preg_match('/^HTTP\/\S+ 200\\b/', $latestHeaders[0] ?? '') && is_string($latestResponse) && strlen($latestResponse) <= 32768) {
+        $latestData = json_decode($latestResponse, true);
+        $apiReport = is_array($latestData) && is_array($latestData['report'] ?? null) ? $latestData['report'] : null;
+        if (is_array($apiReport) && isset($apiReport['receivedAt'])) {
+            if (is_string($apiReport['version'] ?? null)) $apiReport['phpVersion'] = $apiReport['version'];
+            $lastMetrics = $apiReport;
+            $lastTimestamp = strtotime((string) $apiReport['receivedAt']) ?: $lastTimestamp;
+            // MySQL is also an hourly action. Retain its latest completed result between runs.
+            $mysqlAction = $apiReport['actions']['mysql'] ?? null;
+            if (is_array($mysqlAction) && is_string($mysqlAction['status'] ?? null)) {
+                $lastMetrics['mysqlStatus'] = $mysqlAction['status'];
+                $lastMetrics['mysqlQueryMs'] = $mysqlAction['queryMs'] ?? null;
+            }
+        }
+    }
+}
+$actionSampleLabel = static function (array $metrics, string $action): string {
+    $timestamp = $metrics['actionObservedAt'][$action] ?? null;
+    $time = is_string($timestamp) ? strtotime($timestamp) : false;
+    return $time !== false ? 'Last sampled ' . gmdate('M j, Y H:i', $time) . ' UTC' : 'No completed sample yet';
+};
 $latestAttempt = $readAttempt();
 $attemptStatus = (string) ($latestAttempt['status'] ?? '');
 $attemptStage = (string) ($latestAttempt['stage'] ?? '');
@@ -430,9 +462,9 @@ if (strcasecmp($runtimeLabel, 'PHP web runtime') === 0) $runtimeLabel = 'PHP (we
 <div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-file"></use></svg></span><span class="metric-label">Temp file</span></div><div><strong><?= isset($lastMetrics['diskMs']) ? $escape(number_format((float) $lastMetrics['diskMs'], 2)) . ' ms' : 'Unavailable' ?></strong><small>Read and write</small></div></div>
 <div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-chip"></use></svg></span><span class="metric-label">Memory</span></div><div><strong><?= isset($lastMetrics['memoryLimitBytes']) ? $escape(number_format((float) $lastMetrics['memoryLimitBytes'] / 1048576, 0)) . ' MiB' : 'Unknown' ?></strong><small>PHP limit</small></div></div>
 <div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-php"></use></svg></span><span class="metric-label">PHP</span></div><div><strong><?= $escape($lastMetrics['phpVersion'] ?? 'Unknown') ?></strong><small>Runtime version</small></div></div>
-<?php $mysqlState = (string) ($lastMetrics['mysqlStatus'] ?? ''); $mysqlStatusClass = $mysqlState === 'failed' ? 'failed' : ($mysqlState === 'connected' ? '' : 'pending'); ?><div class="metric mysql"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-db"></use></svg></span><span class="metric-label">MySQL</span></div><div><strong class="metric-status <?= $mysqlStatusClass ?>"><?= $mysqlState !== '' ? $escape(ucfirst($mysqlState)) : 'Not run' ?></strong><small><?= isset($lastMetrics['mysqlQueryMs']) ? $escape(number_format((float) $lastMetrics['mysqlQueryMs'], 2)) . ' ms · SELECT 1' : 'Connection probe' ?></small></div></div>
-<?php $compressionAction = $lastMetrics['actions']['compression1MiB'] ?? null; ?><div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-layers"></use></svg></span><span class="metric-label">Compression</span></div><div><strong><?= is_array($compressionAction) ? $escape(number_format((float) $compressionAction['durationMs'], 2)) . ' ms' : 'Not run' ?></strong><small><?= is_array($compressionAction) ? '1 MiB compressed' : 'Hourly probe' ?></small></div></div>
-<?php $fileIoAction = $lastMetrics['actions']['fileIo4MiB'] ?? null; ?><div class="metric wide"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-folder"></use></svg></span><span class="metric-label">File I/O</span></div><div><strong><?= is_array($fileIoAction) ? $escape(number_format((float) $fileIoAction['writeMs'], 2)) . ' / ' . $escape(number_format((float) $fileIoAction['readMs'], 2)) . ' ms' : 'Not run' ?></strong><small><?= is_array($fileIoAction) ? '4 MiB write / read' : 'Six-hour probe' ?></small></div></div>
+<?php $mysqlState = (string) ($lastMetrics['mysqlStatus'] ?? ''); $mysqlStatusClass = $mysqlState === 'failed' ? 'failed' : ($mysqlState === 'connected' ? '' : 'pending'); ?><div class="metric mysql"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-db"></use></svg></span><span class="metric-label">MySQL</span></div><div><strong class="metric-status <?= $mysqlStatusClass ?>"><?= $mysqlState !== '' ? $escape(ucfirst($mysqlState)) : 'Not run yet' ?></strong><small><?= isset($lastMetrics['mysqlQueryMs']) ? $escape(number_format((float) $lastMetrics['mysqlQueryMs'], 2)) . ' ms · SELECT 1' : 'Connection probe' ?><?= is_array($lastMetrics['actions']['mysql'] ?? null) ? ' · ' . $escape($actionSampleLabel($lastMetrics, 'mysql')) : '' ?></small></div></div>
+<?php $compressionAction = $lastMetrics['actions']['compression1MiB'] ?? null; ?><div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-layers"></use></svg></span><span class="metric-label">Compression</span></div><div><strong><?= is_array($compressionAction) ? $escape(number_format((float) $compressionAction['durationMs'], 2)) . ' ms' : 'Not run yet' ?></strong><small><?= is_array($compressionAction) ? $escape($actionSampleLabel($lastMetrics, 'compression1MiB')) : 'Hourly probe' ?></small></div></div>
+<?php $fileIoAction = $lastMetrics['actions']['fileIo4MiB'] ?? null; ?><div class="metric wide"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-folder"></use></svg></span><span class="metric-label">File I/O</span></div><div><strong><?= is_array($fileIoAction) ? $escape(number_format((float) $fileIoAction['writeMs'], 2)) . ' / ' . $escape(number_format((float) $fileIoAction['readMs'], 2)) . ' ms' : 'Not run yet' ?></strong><small><?= is_array($fileIoAction) ? $escape($actionSampleLabel($lastMetrics, 'fileIo4MiB')) : 'Six-hour probe' ?></small></div></div>
 </div><?php else: ?><div class="empty"><div class="empty-state"><svg aria-hidden="true"><use href="#i-gauge"></use></svg><strong>No check results yet</strong><span>Run a fresh check to see this hosting plan’s measurements.</span></div></div><?php endif; ?>
 </section></div>
 <p class="footnote">Measurements are point-in-time samples and may vary between runs. <span class="checker-version">PHP checker v<?= $escape($checkerVersion) ?></span></p>
