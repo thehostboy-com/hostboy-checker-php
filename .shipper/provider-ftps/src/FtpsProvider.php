@@ -220,7 +220,7 @@ final class FtpsProvider implements DeploymentProviderInterface
 
     private function validPathSegments(string $path, bool $allowRoot): bool
     {
-        if (! preg_match('/\A[A-Za-z0-9._/-]+\z/', $path) || str_contains($path, '//')) {
+        if (! preg_match('~\A[A-Za-z0-9._/-]+\z~', $path) || str_contains($path, '//')) {
             return false;
         }
 
