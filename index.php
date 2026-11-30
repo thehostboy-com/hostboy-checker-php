@@ -74,7 +74,7 @@ $readAttempt = static function () use ($attemptPath): array {
     $attempt = is_string($data) ? json_decode($data, true) : null;
     return is_array($attempt) ? $attempt : [];
 };
-$saveAttempt = static function (array $attempt) use ($privateDir, $attemptPath, $attemptLockPath): bool {
+$saveAttempt = static function (array $attempt) use ($privateDir, $attemptPath, $attemptLockPath, $config): bool {
     $lock = @fopen($attemptLockPath, 'c+');
     if ($lock === false || !flock($lock, LOCK_EX)) {
         if (is_resource($lock)) fclose($lock);
@@ -94,7 +94,14 @@ $saveAttempt = static function (array $attempt) use ($privateDir, $attemptPath, 
             'stage' => in_array($attempt['stage'] ?? '', ['starting', 'lock', 'cooldown', 'state', 'benchmark', 'actions', 'report'], true) ? $attempt['stage'] : 'starting',
             'httpStatus' => is_int($attempt['httpStatus'] ?? null) && $attempt['httpStatus'] >= 100 && $attempt['httpStatus'] <= 599 ? $attempt['httpStatus'] : null,
             'requestId' => is_string($attempt['requestId'] ?? null) && preg_match('/^[a-f0-9]{32}$/', $attempt['requestId']) ? $attempt['requestId'] : null,
+            'apiError' => null,
         ];
+        if (is_string($attempt['apiError'] ?? null)) {
+            $safeError = str_replace((string) $config['checkerKey'], '[redacted]', $attempt['apiError']);
+            $safeError = preg_replace('/[^A-Za-z0-9 .,;:()_\/-]/', '', $safeError) ?? '';
+            $safeError = trim(substr($safeError, 0, 180));
+            $record['apiError'] = $safeError !== '' ? $safeError : null;
+        }
         $encoded = json_encode($record, JSON_THROW_ON_ERROR);
         $temporary = @tempnam($privateDir, '.attempt-');
         if ($temporary === false) return false;
@@ -288,12 +295,19 @@ if ($shouldRun) {
                 ]]);
                 $accepted = false;
                 $lastHttpStatus = null;
+                $lastApiError = null;
                 for ($reportAttempt = 0; $reportAttempt < 3; $reportAttempt++) {
                     $response = @file_get_contents($config['reportUrl'], false, $context);
                     $headers = $http_response_header ?? [];
                     $status = 0;
                     if (preg_match('/^HTTP\/\S+ (\d{3})\b/', $headers[0] ?? '', $matches)) $status = (int) $matches[1];
                     $lastHttpStatus = $status > 0 ? $status : $lastHttpStatus;
+                    if ($status >= 400 && $status < 500 && is_string($response) && strlen($response) <= 4096) {
+                        $responseData = json_decode($response, true);
+                        if (is_array($responseData) && is_string($responseData['error'] ?? null)) {
+                            $lastApiError = $responseData['error'];
+                        }
+                    }
                     if ($status === 201 && $response !== false) { $accepted = true; break; }
                     if (($status >= 400 && $status < 500) || $reportAttempt === 2) break;
                     usleep((int) (250000 * (2 ** $reportAttempt)));
@@ -304,6 +318,7 @@ if ($shouldRun) {
                 $message = $accepted ? 'Check complete. TheHostBoy accepted the report.' : 'The check ran, but the report was not accepted.';
                 $attempt['status'] = $accepted ? 'accepted' : 'rejected';
                 $attempt['httpStatus'] = $lastHttpStatus;
+                $attempt['apiError'] = $accepted ? null : $lastApiError;
                 $saveAttempt($attempt);
             } catch (Throwable $error) {
                 $state = ['startedAt' => time(), 'status' => 'error', 'actionSchedule' => $actionSchedule];
@@ -330,7 +345,7 @@ $attemptExplanation = match (true) {
     $attemptStatus === 'accepted' => 'The report API accepted this check.',
     $attemptStatus === 'rejected' && in_array($attemptHttpStatus, [401, 403], true) => 'The API rejected the checker key or installation authorization.',
     $attemptStatus === 'rejected' && $attemptHttpStatus === 404 => 'The report endpoint was not found. Check the configured API URL.',
-    $attemptStatus === 'rejected' && $attemptHttpStatus === 422 => 'The API received the report but rejected its data. Share the request ID with support.',
+    $attemptStatus === 'rejected' && in_array($attemptHttpStatus, [400, 422], true) => 'The API rejected the report data or runtime. See the API detail below and share the request ID if it is unclear.',
     $attemptStatus === 'rejected' && $attemptHttpStatus === 429 => 'The API rate limited this report. Wait before running another check.',
     $attemptStatus === 'rejected' && $attemptHttpStatus >= 500 => 'The API returned a server error. Share the request ID with support.',
     $attemptStatus === 'rejected' && $attemptHttpStatus !== null => 'The API returned an unexpected HTTP status. Share the request ID with support.',
@@ -409,7 +424,7 @@ if (strcasecmp($runtimeLabel, 'PHP web runtime') === 0) $runtimeLabel = 'PHP (we
 <div class="cooldown"><svg aria-hidden="true"><use href="#i-clock"></use></svg>Cooldown: <?= $escape($config['cooldownSeconds']) ?> seconds</div>
 </aside>
 <section class="results-card" aria-labelledby="results-title"><div class="results-heading"><span class="gauge"><svg aria-hidden="true"><use href="#i-gauge"></use></svg></span><div><h2 id="results-title">Latest run results</h2><p>Live measurements from the most recent check.</p></div><?php if ($lastTimestamp > 0): ?><time><?= $escape(gmdate('M j, Y · H:i:s', $lastTimestamp)) ?> UTC</time><?php endif; ?></div>
-<details class="attempt-log"><summary>Latest attempt diagnostics<?php if ($attemptTimestamp > 0): ?> · <?= $escape(gmdate('M j, Y H:i:s', $attemptTimestamp)) ?> UTC<?php endif; ?></summary><p><?= $escape($attemptExplanation) ?></p><?php if ($attemptStatus !== ''): ?><p>Status: <strong><?= $escape($attemptStatus) ?></strong> · Stage: <strong><?= $escape($attemptStage) ?></strong><?php if ($attemptHttpStatus !== null): ?> · HTTP <?= $escape($attemptHttpStatus) ?><?php endif; ?></p><?php endif; ?><?php if (is_string($latestAttempt['requestId'] ?? null)): ?><p>Request ID: <code><?= $escape($latestAttempt['requestId']) ?></code></p><?php endif; ?></details>
+<details class="attempt-log"><summary>Latest attempt diagnostics<?php if ($attemptTimestamp > 0): ?> · <?= $escape(gmdate('M j, Y H:i:s', $attemptTimestamp)) ?> UTC<?php endif; ?></summary><p><?= $escape($attemptExplanation) ?></p><?php if ($attemptStatus !== ''): ?><p>Status: <strong><?= $escape($attemptStatus) ?></strong> · Stage: <strong><?= $escape($attemptStage) ?></strong><?php if ($attemptHttpStatus !== null): ?> · HTTP <?= $escape($attemptHttpStatus) ?><?php endif; ?></p><?php endif; ?><?php if (is_string($latestAttempt['apiError'] ?? null) && $latestAttempt['apiError'] !== ''): ?><p>API detail: <code><?= $escape($latestAttempt['apiError']) ?></code></p><?php endif; ?><?php if (is_string($latestAttempt['requestId'] ?? null)): ?><p>Request ID: <code><?= $escape($latestAttempt['requestId']) ?></code></p><?php endif; ?></details>
 <?php if ($lastTimestamp > 0 && $lastMetrics): ?><div class="metrics">
 <div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-fingerprint"></use></svg></span><span class="metric-label">SHA-256</span></div><div><strong><?= $escape(number_format((float) $lastMetrics['hashMs'], 2)) ?> ms</strong><small>Hash sample</small></div></div>
 <div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-file"></use></svg></span><span class="metric-label">Temp file</span></div><div><strong><?= isset($lastMetrics['diskMs']) ? $escape(number_format((float) $lastMetrics['diskMs'], 2)) . ' ms' : 'Unavailable' ?></strong><small>Read and write</small></div></div>
