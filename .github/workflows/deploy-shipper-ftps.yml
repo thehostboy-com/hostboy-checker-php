@@ -47,6 +47,7 @@ jobs:
       - name: Validate Shipper configuration and provider syntax
         run: |
           composer validate --working-dir=.shipper --no-check-publish
+          php -l index.php
           php -l .shipper/provider-ftps/src/FtpsProvider.php
           php -l .shipper/provider-ftps/src/FtpsPlugin.php
 

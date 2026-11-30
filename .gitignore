@@ -6,6 +6,8 @@
 /.hostboy-private/config.php
 /.hostboy-private/index-state.json
 /.hostboy-private/index-run.lock
+/.hostboy-private/latest-attempt.json
+/.hostboy-private/latest-attempt.lock
 /.deploy-secrets.local.env
 /.shipper/vendor/
 /.shipper/.env

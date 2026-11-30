@@ -49,6 +49,8 @@ if (!is_file($privateDir . '/.htaccess') || !is_dir($privateDir)) {
 }
 $statePath = $privateDir . '/index-state.json';
 $lockPath = $privateDir . '/index-run.lock';
+$attemptPath = $privateDir . '/latest-attempt.json';
+$attemptLockPath = $privateDir . '/latest-attempt.lock';
 $lastRun = static function () use ($statePath): array {
     $data = @file_get_contents($statePath);
     $state = is_string($data) ? json_decode($data, true) : null;
@@ -65,6 +67,44 @@ $saveState = static function (array $state) use ($privateDir, $statePath): bool 
         return @rename($temporary, $statePath);
     } finally {
         if (is_file($temporary)) @unlink($temporary);
+    }
+};
+$readAttempt = static function () use ($attemptPath): array {
+    $data = @file_get_contents($attemptPath);
+    $attempt = is_string($data) ? json_decode($data, true) : null;
+    return is_array($attempt) ? $attempt : [];
+};
+$saveAttempt = static function (array $attempt) use ($privateDir, $attemptPath, $attemptLockPath): bool {
+    $lock = @fopen($attemptLockPath, 'c+');
+    if ($lock === false || !flock($lock, LOCK_EX)) {
+        if (is_resource($lock)) fclose($lock);
+        return false;
+    }
+    $temporary = false;
+    try {
+        $previousData = @file_get_contents($attemptPath);
+        $previous = is_string($previousData) ? json_decode($previousData, true) : null;
+        $sequence = (int) ($attempt['sequence'] ?? 0);
+        if (is_array($previous) && (int) ($previous['sequence'] ?? 0) > $sequence) return true;
+        // Keep only a fixed, secret-free diagnostic shape. This file is overwritten on every trigger.
+        $record = [
+            'attemptedAt' => (int) ($attempt['attemptedAt'] ?? time()),
+            'sequence' => $sequence,
+            'status' => in_array($attempt['status'] ?? '', ['running', 'accepted', 'rejected', 'error', 'rate_limited', 'busy'], true) ? $attempt['status'] : 'error',
+            'stage' => in_array($attempt['stage'] ?? '', ['starting', 'lock', 'cooldown', 'state', 'benchmark', 'actions', 'report'], true) ? $attempt['stage'] : 'starting',
+            'httpStatus' => is_int($attempt['httpStatus'] ?? null) && $attempt['httpStatus'] >= 100 && $attempt['httpStatus'] <= 599 ? $attempt['httpStatus'] : null,
+            'requestId' => is_string($attempt['requestId'] ?? null) && preg_match('/^[a-f0-9]{32}$/', $attempt['requestId']) ? $attempt['requestId'] : null,
+        ];
+        $encoded = json_encode($record, JSON_THROW_ON_ERROR);
+        $temporary = @tempnam($privateDir, '.attempt-');
+        if ($temporary === false) return false;
+        if (@file_put_contents($temporary, $encoded, LOCK_EX) !== strlen($encoded)) return false;
+        @chmod($temporary, 0600);
+        return @rename($temporary, $attemptPath);
+    } finally {
+        if (is_string($temporary) && is_file($temporary)) @unlink($temporary);
+        flock($lock, LOCK_UN);
+        fclose($lock);
     }
 };
 $escape = static fn(mixed $value): string => htmlspecialchars((string) $value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
@@ -136,16 +176,23 @@ function reserveWebActions(string $reportUrl, string $key, array $requested): ar
 }
 
 if ($shouldRun) {
+    $attempt = ['attemptedAt' => time(), 'sequence' => hrtime(true), 'status' => 'running', 'stage' => 'starting'];
+    $saveAttempt($attempt);
     $lock = @fopen($lockPath, 'c+');
-    if ($lock === false || !flock($lock, LOCK_EX | LOCK_NB)) {
-        if (is_resource($lock)) fclose($lock);
+    if ($lock === false) {
+        $message = 'The check could not start because its run-lock file is unavailable.';
+        $saveAttempt(array_merge($attempt, ['status' => 'error', 'stage' => 'lock']));
+    } elseif (!flock($lock, LOCK_EX | LOCK_NB)) {
+        fclose($lock);
         $message = 'A check is already running. Please wait and refresh.';
+        $saveAttempt(array_merge($attempt, ['status' => 'busy', 'stage' => 'lock']));
     } else {
         $state = $lastRun();
         $lastStarted = (int) ($state['startedAt'] ?? 0);
         $remaining = $config['cooldownSeconds'] - (time() - $lastStarted);
         if ($lastStarted > 0 && $remaining > 0) {
             $message = 'A check ran recently. Try again in ' . $remaining . ' seconds.';
+            $saveAttempt(array_merge($attempt, ['status' => 'rate_limited', 'stage' => 'cooldown']));
         } else {
             $actionSchedule = is_array($state['actionSchedule'] ?? null) ? $state['actionSchedule'] : [];
             $now = time();
@@ -156,7 +203,10 @@ if ($shouldRun) {
             $state = ['startedAt' => $now, 'status' => 'running', 'actionSchedule' => $actionSchedule];
             if (!$saveState($state)) {
                 $message = 'The check could not start because its rate-limit state is unavailable.';
+                $saveAttempt(array_merge($attempt, ['status' => 'error', 'stage' => 'state']));
             } else try {
+                $attempt['stage'] = 'benchmark';
+                $saveAttempt($attempt);
                 $block = str_repeat('a', 1048576);
                 $start = hrtime(true);
                 for ($i = 0; $i < 32; $i++) hash('sha256', $block, true);
@@ -169,6 +219,8 @@ if ($shouldRun) {
                         if (@file_put_contents($tmpFile, $block) === strlen($block) && @file_get_contents($tmpFile) !== false) $diskMs = (hrtime(true) - $start) / 1000000;
                     } finally { @unlink($tmpFile); }
                 }
+                $attempt['stage'] = 'actions';
+                $saveAttempt($attempt);
                 [$actionReservationId, $allowedActions] = reserveWebActions($config['reportUrl'], $config['checkerKey'], array_keys($actionsDue));
                 $actionsDue = array_intersect_key($actionsDue, array_flip($allowedActions));
                 $actionSchedule = array_merge($actionSchedule, $actionsDue);
@@ -217,6 +269,10 @@ if ($shouldRun) {
                     $actions['mysql'] = ['status' => $mysqlMetrics['mysqlStatus'], 'queryMs' => $mysqlMetrics['mysqlQueryMs']];
                 }
                 $requestId = bin2hex(random_bytes(16));
+                $attempt['stage'] = 'report';
+                $attempt['requestId'] = $requestId;
+                $attempt['httpStatus'] = null;
+                $saveAttempt($attempt);
                 $payload = json_encode([
                     'runtime' => 'php', 'schemaVersion' => 1,
                     'version' => PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION . '.' . PHP_RELEASE_VERSION,
@@ -231,22 +287,30 @@ if ($shouldRun) {
                     'content' => $payload, 'timeout' => 10, 'follow_location' => 0, 'ignore_errors' => true,
                 ]]);
                 $accepted = false;
-                for ($attempt = 0; $attempt < 3; $attempt++) {
+                $lastHttpStatus = null;
+                for ($reportAttempt = 0; $reportAttempt < 3; $reportAttempt++) {
                     $response = @file_get_contents($config['reportUrl'], false, $context);
                     $headers = $http_response_header ?? [];
                     $status = 0;
                     if (preg_match('/^HTTP\/\S+ (\d{3})\b/', $headers[0] ?? '', $matches)) $status = (int) $matches[1];
+                    $lastHttpStatus = $status > 0 ? $status : $lastHttpStatus;
                     if ($status === 201 && $response !== false) { $accepted = true; break; }
-                    if (($status >= 400 && $status < 500) || $attempt === 2) break;
-                    usleep((int) (250000 * (2 ** $attempt)));
+                    if (($status >= 400 && $status < 500) || $reportAttempt === 2) break;
+                    usleep((int) (250000 * (2 ** $reportAttempt)));
                 }
                 $runMetrics = ['phpVersion' => PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION . '.' . PHP_RELEASE_VERSION, 'hashMs' => $hashMs,
                     'diskMs' => $diskMs, 'memoryLimitBytes' => memoryLimitBytes(), 'actions' => $actions] + $mysqlMetrics;
                 $state = ['startedAt' => time(), 'status' => $accepted ? 'accepted' : 'rejected', 'metrics' => $runMetrics, 'actionSchedule' => $actionSchedule];
                 $message = $accepted ? 'Check complete. TheHostBoy accepted the report.' : 'The check ran, but the report was not accepted.';
+                $attempt['status'] = $accepted ? 'accepted' : 'rejected';
+                $attempt['httpStatus'] = $lastHttpStatus;
+                $saveAttempt($attempt);
             } catch (Throwable $error) {
                 $state = ['startedAt' => time(), 'status' => 'error', 'actionSchedule' => $actionSchedule];
                 $message = 'The check failed. Please try again after the cooldown.';
+                $attempt['status'] = 'error';
+                $attempt['httpStatus'] = null;
+                $saveAttempt($attempt);
             }
             if (!$saveState($state)) $message = 'The result could not be saved; the cooldown remains active.';
         }
@@ -258,6 +322,29 @@ if ($shouldRun) {
 $state = $lastRun();
 $lastTimestamp = (int) ($state['startedAt'] ?? 0);
 $lastMetrics = is_array($state['metrics'] ?? null) ? $state['metrics'] : null;
+$latestAttempt = $readAttempt();
+$attemptStatus = (string) ($latestAttempt['status'] ?? '');
+$attemptStage = (string) ($latestAttempt['stage'] ?? '');
+$attemptHttpStatus = is_int($latestAttempt['httpStatus'] ?? null) ? $latestAttempt['httpStatus'] : null;
+$attemptExplanation = match (true) {
+    $attemptStatus === 'accepted' => 'The report API accepted this check.',
+    $attemptStatus === 'rejected' && in_array($attemptHttpStatus, [401, 403], true) => 'The API rejected the checker key or installation authorization.',
+    $attemptStatus === 'rejected' && $attemptHttpStatus === 404 => 'The report endpoint was not found. Check the configured API URL.',
+    $attemptStatus === 'rejected' && $attemptHttpStatus === 422 => 'The API received the report but rejected its data. Share the request ID with support.',
+    $attemptStatus === 'rejected' && $attemptHttpStatus === 429 => 'The API rate limited this report. Wait before running another check.',
+    $attemptStatus === 'rejected' && $attemptHttpStatus >= 500 => 'The API returned a server error. Share the request ID with support.',
+    $attemptStatus === 'rejected' && $attemptHttpStatus !== null => 'The API returned an unexpected HTTP status. Share the request ID with support.',
+    $attemptStatus === 'rejected' => 'No HTTP response was received. Check outbound HTTPS, endpoint reachability, and timeouts.',
+    $attemptStatus === 'rate_limited' => 'This installation is still inside its local cooldown.',
+    $attemptStatus === 'busy' => 'Another check was already running when this attempt started.',
+    $attemptStatus === 'error' && $attemptStage === 'lock' => 'The run-lock file could not be opened. Check private-directory permissions.',
+    $attemptStatus === 'running' && $attemptStage === 'report' => 'The attempt stopped while waiting for the report API response.',
+    $attemptStatus === 'running' => 'The attempt stopped before report submission, during the recorded stage.',
+    $attemptStatus === 'error' && $attemptStage === 'report' => 'A PHP error interrupted report submission. Share the request ID with support.',
+    $attemptStatus === 'error' => 'A PHP error interrupted the check during the recorded stage.',
+    default => 'Run a check to create the first diagnostic record.',
+};
+$attemptTimestamp = (int) ($latestAttempt['attemptedAt'] ?? 0);
 $providerSlug = strtolower(trim((string) preg_replace('/[^a-z0-9]+/i', '-', (string) $config['provider']), '-'));
 if ($providerSlug === '') $providerSlug = 'hosting';
 $providerDetailsUrl = 'https://thehostboy.com/providers/' . rawurlencode($providerSlug) . '/';
@@ -286,7 +373,7 @@ if (strcasecmp($runtimeLabel, 'PHP web runtime') === 0) $runtimeLabel = 'PHP (we
 @media(max-width:380px){.hero{grid-template-columns:minmax(0,1fr) 31%;min-height:135px}.hero h1{font-size:25px}.hero-copy p:last-child{font-size:11px}.mascot img{width:165%}.facts{column-gap:8px}.metric strong{font-size:16px}}
 @media(min-width:901px){.results-card{padding:30px 14px 23px 29px}.results-heading{gap:20px;margin-bottom:30px}.gauge{width:64px;height:64px}.hero h1{font-size:48px}.provider-card{padding:12px 20px 17px}.provider-top{min-height:88px}.facts{margin-top:6px}.run{min-height:51px}.cooldown{padding:13px 8px}.metrics{grid-template-columns:repeat(12,minmax(0,1fr));gap:22px 15px}.metric:nth-child(-n+4){grid-column:span 3}.metric:nth-child(n+5){grid-column:span 4}.metric.wide{grid-column:span 4}.metric-label{font-size:16px}.metric strong{font-size:28px}.metric small{font-size:12px}.results-heading h2{font-size:28px}.results-heading p{font-size:15px}}
 @media(max-width:900px){.metric:nth-child(n){grid-column:span 1}.metric.wide{grid-column:span 2}}
-.metric-status{display:inline-block!important;width:auto!important;margin-top:4px!important;padding:4px 9px;border-radius:999px;background:#e5f2e4;color:#28552b;font-size:12px!important;letter-spacing:0}.metric-status.failed{background:#ffebe3;color:#a64437}.metric-status.pending{background:#f4eddb;color:#705b2d}
+.metric-status{display:inline-block!important;width:auto!important;margin-top:4px!important;padding:4px 9px;border-radius:999px;background:#e5f2e4;color:#28552b;font-size:12px!important;letter-spacing:0}.metric-status.failed{background:#ffebe3;color:#a64437}.metric-status.pending{background:#f4eddb;color:#705b2d}.attempt-log{margin:-25px 0 20px;padding:10px 13px;border:1px solid #efdfd2;border-radius:10px;background:#fff8f1;color:var(--muted);font-size:12px}.attempt-log summary{color:var(--teal);font-weight:750;cursor:pointer}.attempt-log p{margin:7px 0 0}.attempt-log code{font-size:11px;overflow-wrap:anywhere}
 </style>
 </head>
 <body>
@@ -322,6 +409,7 @@ if (strcasecmp($runtimeLabel, 'PHP web runtime') === 0) $runtimeLabel = 'PHP (we
 <div class="cooldown"><svg aria-hidden="true"><use href="#i-clock"></use></svg>Cooldown: <?= $escape($config['cooldownSeconds']) ?> seconds</div>
 </aside>
 <section class="results-card" aria-labelledby="results-title"><div class="results-heading"><span class="gauge"><svg aria-hidden="true"><use href="#i-gauge"></use></svg></span><div><h2 id="results-title">Latest run results</h2><p>Live measurements from the most recent check.</p></div><?php if ($lastTimestamp > 0): ?><time><?= $escape(gmdate('M j, Y · H:i:s', $lastTimestamp)) ?> UTC</time><?php endif; ?></div>
+<details class="attempt-log"><summary>Latest attempt diagnostics<?php if ($attemptTimestamp > 0): ?> · <?= $escape(gmdate('M j, Y H:i:s', $attemptTimestamp)) ?> UTC<?php endif; ?></summary><p><?= $escape($attemptExplanation) ?></p><?php if ($attemptStatus !== ''): ?><p>Status: <strong><?= $escape($attemptStatus) ?></strong> · Stage: <strong><?= $escape($attemptStage) ?></strong><?php if ($attemptHttpStatus !== null): ?> · HTTP <?= $escape($attemptHttpStatus) ?><?php endif; ?></p><?php endif; ?><?php if (is_string($latestAttempt['requestId'] ?? null)): ?><p>Request ID: <code><?= $escape($latestAttempt['requestId']) ?></code></p><?php endif; ?></details>
 <?php if ($lastTimestamp > 0 && $lastMetrics): ?><div class="metrics">
 <div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-fingerprint"></use></svg></span><span class="metric-label">SHA-256</span></div><div><strong><?= $escape(number_format((float) $lastMetrics['hashMs'], 2)) ?> ms</strong><small>Hash sample</small></div></div>
 <div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-file"></use></svg></span><span class="metric-label">Temp file</span></div><div><strong><?= isset($lastMetrics['diskMs']) ? $escape(number_format((float) $lastMetrics['diskMs'], 2)) . ' ms' : 'Unavailable' ?></strong><small>Read and write</small></div></div>
