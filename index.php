@@ -332,5 +332,5 @@ if (strcasecmp($runtimeLabel, 'PHP web runtime') === 0) $runtimeLabel = 'PHP (we
 <?php $fileIoAction = $lastMetrics['actions']['fileIo4MiB'] ?? null; ?><div class="metric wide"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-folder"></use></svg></span><span class="metric-label">File I/O</span></div><div><strong><?= is_array($fileIoAction) ? $escape(number_format((float) $fileIoAction['writeMs'], 2)) . ' / ' . $escape(number_format((float) $fileIoAction['readMs'], 2)) . ' ms' : 'Not run' ?></strong><small><?= is_array($fileIoAction) ? '4 MiB write / read' : 'Six-hour probe' ?></small></div></div>
 </div><?php else: ?><div class="empty"><div class="empty-state"><svg aria-hidden="true"><use href="#i-gauge"></use></svg><strong>No check results yet</strong><span>Run a fresh check to see this hosting plan’s measurements.</span></div></div><?php endif; ?>
 </section></div>
-<p class="footnote">Measurements are point-in-time samples and may vary between runs. <span class="checker-version">Checker v<?= $escape($checkerVersion) ?></span></p>
+<p class="footnote">Measurements are point-in-time samples and may vary between runs. <span class="checker-version">PHP checker v<?= $escape($checkerVersion) ?></span></p>
 </main></body></html>
