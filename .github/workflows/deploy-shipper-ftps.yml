@@ -1,0 +1,69 @@
+name: Deploy InfinityFree checker with ShipperCLI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: infinityfree-checker-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: ShipperCLI · InfinityFree
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      HOSTBOY_FTPS_HOST: ${{ secrets.HOSTBOY_FTPS_HOST }}
+      HOSTBOY_FTPS_PORT: ${{ secrets.HOSTBOY_FTPS_PORT }}
+      HOSTBOY_FTPS_USERNAME: ${{ secrets.HOSTBOY_FTPS_USERNAME }}
+      HOSTBOY_FTPS_PASSWORD: ${{ secrets.HOSTBOY_FTPS_PASSWORD }}
+      HOSTBOY_FTPS_REMOTE_PATH: ${{ secrets.HOSTBOY_FTPS_REMOTE_PATH }}
+    steps:
+      - name: Check out the selected revision
+        uses: actions/checkout@v4
+
+      - name: Set up PHP for ShipperCLI
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.3'
+          tools: composer:v2
+
+      - name: Require deployment secrets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in HOSTBOY_FTPS_HOST HOSTBOY_FTPS_PORT HOSTBOY_FTPS_USERNAME HOSTBOY_FTPS_PASSWORD HOSTBOY_FTPS_REMOTE_PATH; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "Missing required Actions secret: $name" >&2
+              exit 1
+            fi
+          done
+
+      - name: Validate Shipper configuration and provider syntax
+        run: |
+          composer validate --working-dir=.shipper --no-check-publish
+          php -l .shipper/provider-ftps/src/FtpsProvider.php
+          php -l .shipper/provider-ftps/src/FtpsPlugin.php
+
+      - name: Install ShipperCLI and the local FTPS provider
+        run: composer install --working-dir=.shipper --no-interaction --prefer-dist --no-progress --no-dev
+
+      - name: Deploy allowlisted checker files
+        run: .shipper/vendor/bin/shipper apply php-checker --profile=infinityfree --config=.shipper/shipper.yml --force
+
+      - name: Verify the live checker version
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected_version="$(tr -d '\r\n' < version.txt)"
+          actual_version="$(curl --fail --silent --show-error --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 30 "https://hostboy.freehosting.dev/version.txt?deploy=${GITHUB_SHA}")"
+          if [[ "$actual_version" != "$expected_version" ]]; then
+            echo "Live checker version did not match this revision." >&2
+            exit 1
+          fi
+          echo "Live checker version matches the deployed source."

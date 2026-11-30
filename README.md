@@ -36,4 +36,4 @@ The CLI checker remains available as `hostboy-checker.php`. Across the Node, Pyt
 
 ## Automated deployments
 
-The SFTP workflow setup and secret names are documented in [deployment targets](docs/deployment-targets.md). It supports multiple allowed SFTP targets from `main`; InfinityFree remains a manual test target because its service does not support SFTP or automated uploads.
+Deployment setup and secret names are documented in [deployment targets](docs/deployment-targets.md). ShipperCLI’s FTPS provider deploys the InfinityFree checker after changes reach `main`; a separate SFTP workflow remains available for future SFTP targets. The deployment uploads only the public checker files and leaves its private configuration in place.

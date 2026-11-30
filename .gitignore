@@ -7,3 +7,5 @@
 /.hostboy-private/index-state.json
 /.hostboy-private/index-run.lock
 /.deploy-secrets.local.env
+/.shipper/vendor/
+/.shipper/.env

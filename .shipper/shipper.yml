@@ -1,0 +1,23 @@
+providers:
+  ftps:
+    targets:
+      infinityfree:
+        host: "${HOSTBOY_FTPS_HOST}"
+        port: "${HOSTBOY_FTPS_PORT}"
+        username: "${HOSTBOY_FTPS_USERNAME}"
+        password: "${HOSTBOY_FTPS_PASSWORD}"
+        remote_path: "${HOSTBOY_FTPS_REMOTE_PATH}"
+        files:
+          - index.php
+          - version.txt
+          - assets/hostboy-checker-mascot.png
+
+projects:
+  php-checker:
+    provider: ftps
+    path: .
+    profiles:
+      infinityfree:
+        branch: main
+        domain: hostboy.freehosting.dev
+        target: infinityfree

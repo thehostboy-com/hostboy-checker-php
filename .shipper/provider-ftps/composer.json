@@ -1,0 +1,19 @@
+{
+  "name": "thehostboy/shipper-provider-ftps",
+  "description": "ShipperCLI provider for explicit FTPS file deployments",
+  "type": "shipper-plugin",
+  "license": "MIT",
+  "require": {
+    "php": "^8.3",
+    "shippercli/contracts": "^1.2",
+    "symfony/process": "^7.3"
+  },
+  "autoload": {
+    "psr-4": {
+      "TheHostBoy\\ShipperFtps\\": "src/"
+    }
+  },
+  "extra": {
+    "shipper-plugin": "TheHostBoy\\ShipperFtps\\FtpsPlugin"
+  }
+}

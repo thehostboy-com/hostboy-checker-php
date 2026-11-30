@@ -1,0 +1,28 @@
+{
+  "name": "thehostboy/hostboy-checker-deploy",
+  "type": "project",
+  "license": "proprietary",
+  "require": {
+    "php": "^8.3",
+    "shippercli/cli": "1.0.3",
+    "thehostboy/shipper-provider-ftps": "1.0.0"
+  },
+  "repositories": [
+    {
+      "type": "path",
+      "url": "provider-ftps",
+      "options": {
+        "symlink": false,
+        "versions": {
+          "thehostboy/shipper-provider-ftps": "1.0.0"
+        }
+      }
+    }
+  ],
+  "config": {
+    "sort-packages": true,
+    "allow-plugins": {
+      "pestphp/pest-plugin": true
+    }
+  }
+}
