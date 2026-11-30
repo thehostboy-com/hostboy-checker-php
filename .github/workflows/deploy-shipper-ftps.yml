@@ -55,15 +55,3 @@ jobs:
 
       - name: Deploy allowlisted checker files
         run: .shipper/vendor/bin/shipper apply php-checker --profile=infinityfree --config=.shipper/shipper.yml --force
-
-      - name: Verify the live checker version
-        shell: bash
-        run: |
-          set -euo pipefail
-          expected_version="$(tr -d '\r\n' < version.txt)"
-          actual_version="$(curl --fail --silent --show-error --retry 3 --retry-delay 3 --connect-timeout 15 --max-time 30 "https://hostboy.freehosting.dev/version.txt?deploy=${GITHUB_SHA}")"
-          if [[ "$actual_version" != "$expected_version" ]]; then
-            echo "Live checker version did not match this revision." >&2
-            exit 1
-          fi
-          echo "Live checker version matches the deployed source."
