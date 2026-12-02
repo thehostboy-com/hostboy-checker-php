@@ -163,6 +163,55 @@ function mysqlCheck(array $settings): array
     }
 }
 
+function phpEnvironmentMetrics(): array
+{
+    $extensions = ['curl', 'gd', 'intl', 'mbstring', 'mysqli', 'pdo_mysql', 'soap', 'sodium', 'xml', 'zip'];
+    $availability = [];
+    foreach ($extensions as $extension) {
+        $availability[$extension] = function_exists('extension_loaded') ? extension_loaded($extension) : null;
+    }
+
+    $opcache = 'unknown';
+    if (!extension_loaded('Zend OPcache')) {
+        $opcache = 'unavailable';
+    } elseif (!function_exists('opcache_get_status')) {
+        $opcache = 'restricted';
+    } else {
+        $status = @opcache_get_status(false);
+        if (is_array($status) && is_bool($status['opcache_enabled'] ?? null)) {
+            $opcache = $status['opcache_enabled'] ? 'enabled' : 'disabled';
+        } elseif ((string) @ini_get('opcache.enable') === '0') {
+            $opcache = 'disabled';
+        } elseif ($status === false) {
+            $opcache = 'restricted';
+        }
+    }
+    return [
+        'phpPeakMemoryBytes' => function_exists('memory_get_peak_usage') ? memory_get_peak_usage() : null,
+        'opcacheStatus' => $opcache,
+        'extensionAvailability' => $availability,
+    ];
+}
+
+function phpSyntheticAction(): ?array
+{
+    $started = hrtime(true);
+    try {
+        $rows = [];
+        for ($i = 0; $i < 2000; $i++) {
+            $rows[] = ['id' => $i, 'score' => ($i * 17) % 997, 'label' => 'hostboy'];
+        }
+        $encoded = json_encode($rows, JSON_THROW_ON_ERROR);
+        $decoded = json_decode($encoded, true, 16, JSON_THROW_ON_ERROR);
+        if (!is_array($decoded) || count($decoded) !== 2000) return null;
+        usort($decoded, static fn(array $left, array $right): int => ($left['score'] <=> $right['score']) ?: ($left['id'] <=> $right['id']));
+        if (!isset($decoded[0]['score'], $decoded[1999]['score']) || $decoded[0]['score'] > $decoded[1999]['score']) return null;
+        return ['durationMs' => (hrtime(true) - $started) / 1000000, 'items' => 2000];
+    } catch (Throwable) {
+        return null;
+    }
+}
+
 function reserveWebActions(string $reportUrl, string $key, array $requested): array
 {
     if (!$requested) return [null, []];
@@ -207,6 +256,7 @@ if ($shouldRun) {
             if ($now - (int) ($actionSchedule['compression1MiB'] ?? 0) >= 3600) $actionsDue['compression1MiB'] = $now;
             if ($now - (int) ($actionSchedule['fileIo4MiB'] ?? 0) >= 21600) $actionsDue['fileIo4MiB'] = $now;
             if ($mysqlConfig['enabled'] && $now - (int) ($actionSchedule['mysql'] ?? 0) >= 3600) $actionsDue['mysql'] = $now;
+            if ($now - (int) ($actionSchedule['phpSynthetic'] ?? 0) >= 21600) $actionsDue['phpSynthetic'] = $now;
             $state = ['startedAt' => $now, 'status' => 'running', 'actionSchedule' => $actionSchedule];
             if (!$saveState($state)) {
                 $message = 'The check could not start because its rate-limit state is unavailable.';
@@ -275,6 +325,11 @@ if ($shouldRun) {
                     $mysqlMetrics = mysqlCheck($mysqlConfig);
                     $actions['mysql'] = ['status' => $mysqlMetrics['mysqlStatus'], 'queryMs' => $mysqlMetrics['mysqlQueryMs']];
                 }
+                if (in_array('phpSynthetic', $allowedActions, true)) {
+                    $synthetic = phpSyntheticAction();
+                    if ($synthetic !== null) $actions['phpSynthetic'] = $synthetic;
+                }
+                $phpMetrics = phpEnvironmentMetrics();
                 $requestId = bin2hex(random_bytes(16));
                 $attempt['stage'] = 'report';
                 $attempt['requestId'] = $requestId;
@@ -285,6 +340,8 @@ if ($shouldRun) {
                     'version' => PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION . '.' . PHP_RELEASE_VERSION,
                     'suite' => 'hostboy-v1', 'requestId' => $requestId, 'hashMs' => $hashMs,
                     'diskMs' => $diskMs, 'memoryLimitBytes' => memoryLimitBytes(), 'availableParallelism' => null,
+                    'phpPeakMemoryBytes' => $phpMetrics['phpPeakMemoryBytes'], 'opcacheStatus' => $phpMetrics['opcacheStatus'],
+                    'extensionAvailability' => $phpMetrics['extensionAvailability'],
                     'mysqlStatus' => $mysqlMetrics['mysqlStatus'], 'mysqlQueryMs' => $mysqlMetrics['mysqlQueryMs'],
                     'actionReservationId' => $actionReservationId, 'actions' => (object) $actions,
                 ], JSON_THROW_ON_ERROR);
@@ -313,7 +370,7 @@ if ($shouldRun) {
                     usleep((int) (250000 * (2 ** $reportAttempt)));
                 }
                 $runMetrics = ['phpVersion' => PHP_MAJOR_VERSION . '.' . PHP_MINOR_VERSION . '.' . PHP_RELEASE_VERSION, 'hashMs' => $hashMs,
-                    'diskMs' => $diskMs, 'memoryLimitBytes' => memoryLimitBytes(), 'actions' => $actions] + $mysqlMetrics;
+                    'diskMs' => $diskMs, 'memoryLimitBytes' => memoryLimitBytes(), 'actions' => $actions] + $mysqlMetrics + $phpMetrics;
                 $state = ['startedAt' => time(), 'status' => $accepted ? 'accepted' : 'rejected', 'metrics' => $runMetrics, 'actionSchedule' => $actionSchedule];
                 $message = $accepted ? 'Check complete. TheHostBoy accepted the report.' : 'The check ran, but the report was not accepted.';
                 $attempt['status'] = $accepted ? 'accepted' : 'rejected';
@@ -421,6 +478,7 @@ if (strcasecmp($runtimeLabel, 'PHP web runtime') === 0) $runtimeLabel = 'PHP (we
 @media(min-width:901px){.results-card{padding:30px 14px 23px 29px}.results-heading{gap:20px;margin-bottom:30px}.gauge{width:64px;height:64px}.hero h1{font-size:48px}.provider-card{padding:12px 20px 17px}.provider-top{min-height:88px}.facts{margin-top:6px}.run{min-height:51px}.cooldown{padding:13px 8px}.metrics{grid-template-columns:repeat(12,minmax(0,1fr));gap:22px 15px}.metric:nth-child(-n+4){grid-column:span 3}.metric:nth-child(n+5){grid-column:span 4}.metric.wide{grid-column:span 4}.metric-label{font-size:16px}.metric strong{font-size:28px}.metric small{font-size:12px}.results-heading h2{font-size:28px}.results-heading p{font-size:15px}}
 @media(max-width:900px){.metric:nth-child(n){grid-column:span 1}.metric.wide{grid-column:span 2}}
 .metric-status{display:inline-block!important;width:auto!important;margin-top:4px!important;padding:4px 9px;border-radius:999px;background:#e5f2e4;color:#28552b;font-size:12px!important;letter-spacing:0}.metric-status.failed{background:#ffebe3;color:#a64437}.metric-status.pending{background:#f4eddb;color:#705b2d}.attempt-log{margin:-25px 0 20px;padding:10px 13px;border:1px solid #efdfd2;border-radius:10px;background:#fff8f1;color:var(--muted);font-size:12px}.attempt-log summary{color:var(--teal);font-weight:750;cursor:pointer}.attempt-log p{margin:7px 0 0}.attempt-log code{font-size:11px;overflow-wrap:anywhere}
+.extension-list{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}.extension-list span{padding:4px 7px;border:1px solid #eddfd2;border-radius:999px;background:#fffdf9;font-size:11px;color:var(--muted)}
 </style>
 </head>
 <body>
@@ -460,11 +518,15 @@ if (strcasecmp($runtimeLabel, 'PHP web runtime') === 0) $runtimeLabel = 'PHP (we
 <?php if ($lastTimestamp > 0 && $lastMetrics): ?><div class="metrics">
 <div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-fingerprint"></use></svg></span><span class="metric-label">SHA-256</span></div><div><strong><?= $escape(number_format((float) $lastMetrics['hashMs'], 2)) ?> ms</strong><small>Hash sample</small></div></div>
 <div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-file"></use></svg></span><span class="metric-label">Temp file</span></div><div><strong><?= isset($lastMetrics['diskMs']) ? $escape(number_format((float) $lastMetrics['diskMs'], 2)) . ' ms' : 'Unavailable' ?></strong><small>Read and write</small></div></div>
-<div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-chip"></use></svg></span><span class="metric-label">Memory</span></div><div><strong><?= isset($lastMetrics['memoryLimitBytes']) ? $escape(number_format((float) $lastMetrics['memoryLimitBytes'] / 1048576, 0)) . ' MiB' : 'Unknown' ?></strong><small>PHP limit</small></div></div>
+<div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-chip"></use></svg></span><span class="metric-label">PHP memory limit</span></div><div><strong><?= isset($lastMetrics['memoryLimitBytes']) ? $escape(number_format((float) $lastMetrics['memoryLimitBytes'] / 1048576, 0)) . ' MiB' : 'Unknown' ?></strong><small>Configured script limit</small></div></div>
+<div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-chip"></use></svg></span><span class="metric-label">Peak PHP memory</span></div><div><strong><?= isset($lastMetrics['phpPeakMemoryBytes']) ? $escape(number_format((float) $lastMetrics['phpPeakMemoryBytes'] / 1048576, 2)) . ' MiB' : 'Unknown' ?></strong><small>Script allocation; not total host RAM</small></div></div>
+<div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-php"></use></svg></span><span class="metric-label">OPcache</span></div><div><strong><?= $escape(ucfirst((string) ($lastMetrics['opcacheStatus'] ?? 'unknown'))) ?></strong><small>Host visibility may be restricted</small></div></div>
+<div class="metric wide"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-code"></use></svg></span><span class="metric-label">Common PHP extensions</span></div><?php $extensions = is_array($lastMetrics['extensionAvailability'] ?? null) ? $lastMetrics['extensionAvailability'] : []; ?><div class="extension-list"><?php foreach (['curl', 'gd', 'intl', 'mbstring', 'mysqli', 'pdo_mysql', 'soap', 'sodium', 'xml', 'zip'] as $extension): $available = $extensions[$extension] ?? null; ?><span><?= $escape($extension) ?>: <?= $available === true ? 'available' : ($available === false ? 'unavailable' : 'unknown') ?></span><?php endforeach; ?></div><small>Unknown means the host did not expose the result.</small></div>
 <div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-php"></use></svg></span><span class="metric-label">PHP</span></div><div><strong><?= $escape($lastMetrics['phpVersion'] ?? 'Unknown') ?></strong><small>Runtime version</small></div></div>
 <?php $mysqlState = (string) ($lastMetrics['mysqlStatus'] ?? ''); $mysqlStatusClass = $mysqlState === 'failed' ? 'failed' : ($mysqlState === 'connected' ? '' : 'pending'); ?><div class="metric mysql"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-db"></use></svg></span><span class="metric-label">MySQL</span></div><div><strong class="metric-status <?= $mysqlStatusClass ?>"><?= $mysqlState !== '' ? $escape(ucfirst($mysqlState)) : 'Not run yet' ?></strong><small><?= isset($lastMetrics['mysqlQueryMs']) ? $escape(number_format((float) $lastMetrics['mysqlQueryMs'], 2)) . ' ms · SELECT 1' : 'Connection probe' ?><?= is_array($lastMetrics['actions']['mysql'] ?? null) ? ' · ' . $escape($actionSampleLabel($lastMetrics, 'mysql')) : '' ?></small></div></div>
 <?php $compressionAction = $lastMetrics['actions']['compression1MiB'] ?? null; ?><div class="metric"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-layers"></use></svg></span><span class="metric-label">Compression</span></div><div><strong><?= is_array($compressionAction) ? $escape(number_format((float) $compressionAction['durationMs'], 2)) . ' ms' : 'Not run yet' ?></strong><small><?= is_array($compressionAction) ? $escape($actionSampleLabel($lastMetrics, 'compression1MiB')) : 'Hourly probe' ?></small></div></div>
 <?php $fileIoAction = $lastMetrics['actions']['fileIo4MiB'] ?? null; ?><div class="metric wide"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-folder"></use></svg></span><span class="metric-label">File I/O</span></div><div><strong><?= is_array($fileIoAction) ? $escape(number_format((float) $fileIoAction['writeMs'], 2)) . ' / ' . $escape(number_format((float) $fileIoAction['readMs'], 2)) . ' ms' : 'Not run yet' ?></strong><small><?= is_array($fileIoAction) ? $escape($actionSampleLabel($lastMetrics, 'fileIo4MiB')) : 'Six-hour probe' ?></small></div></div>
+<?php $syntheticAction = $lastMetrics['actions']['phpSynthetic'] ?? null; ?><div class="metric wide"><div class="metric-top"><span class="metric-icon"><svg><use href="#i-layers"></use></svg></span><span class="metric-label">Synthetic PHP workload</span></div><div><strong><?= is_array($syntheticAction) ? $escape(number_format((float) $syntheticAction['durationMs'], 2)) . ' ms' : 'Not run yet' ?></strong><small><?= is_array($syntheticAction) ? $escape($actionSampleLabel($lastMetrics, 'phpSynthetic')) . ' · fixed 2,000 item JSON and sort task' : 'Fixed 2,000 item JSON and sort task · six-hour limit' ?></small><small>Synthetic microbenchmark; not a measure of normal site traffic.</small></div></div>
 </div><?php else: ?><div class="empty"><div class="empty-state"><svg aria-hidden="true"><use href="#i-gauge"></use></svg><strong>No check results yet</strong><span>Run a fresh check to see this hosting plan’s measurements.</span></div></div><?php endif; ?>
 </section></div>
 <p class="footnote">Measurements are point-in-time samples and may vary between runs. <span class="checker-version">PHP checker v<?= $escape($checkerVersion) ?></span></p>

@@ -16,6 +16,25 @@ function memoryLimitBytes(): ?float
     return (float) $parts[1] * $factor[strtoupper($parts[2])];
 }
 
+function phpEnvironmentMetrics(): array
+{
+    $extensions = [];
+    foreach (['curl', 'gd', 'intl', 'mbstring', 'mysqli', 'pdo_mysql', 'soap', 'sodium', 'xml', 'zip'] as $name) {
+        $extensions[$name] = function_exists('extension_loaded') ? extension_loaded($name) : null;
+    }
+    $opcache = 'unknown';
+    if (!extension_loaded('Zend OPcache')) $opcache = 'unavailable';
+    elseif (!function_exists('opcache_get_status')) $opcache = 'restricted';
+    else {
+        $status = @opcache_get_status(false);
+        if (is_array($status) && is_bool($status['opcache_enabled'] ?? null)) $opcache = $status['opcache_enabled'] ? 'enabled' : 'disabled';
+        elseif ((string) @ini_get('opcache.enable') === '0') $opcache = 'disabled';
+        elseif ($status === false) $opcache = 'restricted';
+    }
+    return ['phpPeakMemoryBytes' => function_exists('memory_get_peak_usage') ? memory_get_peak_usage() : null,
+        'opcacheStatus' => $opcache, 'extensionAvailability' => $extensions];
+}
+
 function diskTiming(string $block): ?float
 {
     $file = @tempnam(sys_get_temp_dir(), 'hostboy-');
@@ -50,6 +69,7 @@ function dueActions(string $endpoint, string $key): array
         $due = [];
         if ($now - (int) ($state['compression1MiB'] ?? 0) >= 3600) $due['compression1MiB'] = $now;
         if ($now - (int) ($state['fileIo4MiB'] ?? 0) >= 21600) $due['fileIo4MiB'] = $now;
+        if ($now - (int) ($state['phpSynthetic'] ?? 0) >= 21600) $due['phpSynthetic'] = $now;
         return $due;
     } finally { flock($lock, LOCK_UN); fclose($lock); }
 }
@@ -121,6 +141,39 @@ function actionMetrics(array $allowed): array
     return $actions;
 }
 
+function phpSyntheticAction(): ?array
+{
+    $started = hrtime(true);
+    try {
+        $rows = [];
+        for ($i = 0; $i < 2000; $i++) $rows[] = ['id' => $i, 'score' => ($i * 17) % 997, 'label' => 'hostboy'];
+        $decoded = json_decode(json_encode($rows, JSON_THROW_ON_ERROR), true, 16, JSON_THROW_ON_ERROR);
+        if (!is_array($decoded) || count($decoded) !== 2000) return null;
+        usort($decoded, static fn(array $a, array $b): int => ($a['score'] <=> $b['score']) ?: ($a['id'] <=> $b['id']));
+        if (($decoded[0]['score'] ?? PHP_INT_MAX) > ($decoded[1999]['score'] ?? -1)) return null;
+        return ['durationMs' => (hrtime(true) - $started) / 1000000, 'items' => 2000];
+    } catch (Throwable) { return null; }
+}
+
+function phpEnvironmentMetrics(): array
+{
+    $extensions = [];
+    foreach (['curl', 'gd', 'intl', 'mbstring', 'mysqli', 'pdo_mysql', 'soap', 'sodium', 'xml', 'zip'] as $name) {
+        $extensions[$name] = function_exists('extension_loaded') ? extension_loaded($name) : null;
+    }
+    $opcache = 'unknown';
+    if (!extension_loaded('Zend OPcache')) $opcache = 'unavailable';
+    elseif (!function_exists('opcache_get_status')) $opcache = 'restricted';
+    else {
+        $status = @opcache_get_status(false);
+        if (is_array($status) && is_bool($status['opcache_enabled'] ?? null)) $opcache = $status['opcache_enabled'] ? 'enabled' : 'disabled';
+        elseif ((string) @ini_get('opcache.enable') === '0') $opcache = 'disabled';
+        elseif ($status === false) $opcache = 'restricted';
+    }
+    return ['phpPeakMemoryBytes' => function_exists('memory_get_peak_usage') ? memory_get_peak_usage() : null,
+        'opcacheStatus' => $opcache, 'extensionAvailability' => $extensions];
+}
+
 function reserveActions(string $endpoint, string $key, array $requested): array
 {
     if (!$requested) return [null, []];
@@ -159,6 +212,8 @@ try {
     }
     $hashMs = (hrtime(true) - $start) / 1000000;
     $actions = actionMetrics($allowedActions);
+    if (in_array('phpSynthetic', $allowedActions, true) && ($synthetic = phpSyntheticAction()) !== null) $actions['phpSynthetic'] = $synthetic;
+    $environment = phpEnvironmentMetrics();
     $payload = json_encode([
         'runtime' => 'php',
         'schemaVersion' => 1,
@@ -169,6 +224,9 @@ try {
         'hashMs' => $hashMs,
         'diskMs' => diskTiming($block),
         'memoryLimitBytes' => memoryLimitBytes(),
+        'phpPeakMemoryBytes' => $environment['phpPeakMemoryBytes'],
+        'opcacheStatus' => $environment['opcacheStatus'],
+        'extensionAvailability' => $environment['extensionAvailability'],
         'availableParallelism' => null,
         'actions' => $actions,
     ], JSON_THROW_ON_ERROR);

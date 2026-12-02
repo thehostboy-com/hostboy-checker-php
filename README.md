@@ -1,6 +1,6 @@
 # TheHostBoy checker for PHP
 
-Measures a bounded SHA-256 workload, temporary-file read/write timing, PHP memory limit, and PHP runtime version, then submits one schema v1 report to TheHostBoy.
+Measures a bounded SHA-256 workload, temporary-file read/write timing, PHP memory limit and script-accounted peak memory, OPcache visibility/status, common PHP extension availability, and PHP runtime version. A fixed-size synthetic JSON/sort action is rate limited separately by the API.
 
 ## Requirements
 
@@ -21,11 +21,13 @@ php hostboy-checker.php
 
 The report URL and key are provided by TheHostBoy. Keep the key private; it allows submissions for this installation. To run periodically, configure both environment variables in the hosting account's cron environment and schedule `php /absolute/path/hostboy-checker.php`. Do not commit a key or a `.env` file.
 
-The script sends a report at most once per run, retries bounded transient failures, times out requests, and does not follow redirects. Every run measures a small hash and temporary-file sample; gzip compression of 1 MiB runs at most hourly, and 4 MiB file read/write runs every six hours. The API reserves optional actions before they run; local cooldowns are saved only after a grant, and the API enforces them across checker processes. The checker performs local CPU and temporary-storage work; it does not scan site files or collect visitor data.
+The script sends a report at most once per run, retries bounded transient failures, times out requests, and does not follow redirects. Every run measures a small hash and temporary-file sample; gzip compression of 1 MiB runs at most hourly, and 4 MiB file read/write runs every six hours. The PHP synthetic JSON encode/decode and sort workload is capped at 2,000 items and has its own six-hour API cooldown. It is labeled synthetic and is not representative of normal website traffic. PHP reports script-accounted peak memory (not total host RAM), OPcache state, and common extension availability; restrictions or hidden values remain marked unknown or restricted. The API reserves optional actions before they run; local cooldowns are saved only after a grant, and the API enforces them across checker processes. The checker performs local CPU and temporary-storage work; it does not scan site files or collect visitor data.
 
 The default endpoint for a user-contributed installation is `/api/v1/community/reports`. Provider-authorized installations use the exact report URL supplied by an administrator. Community results are labeled self-reported and kept out of provider plan rankings.
 
 ## Shared-host web checker
+
+Both PHP checker entry points submit peak PHP script allocation (not total host RAM), OPcache state, and availability of common extensions. Values hidden by host restrictions remain unknown or restricted. The API reserves the fixed-size synthetic JSON encode/decode and sort task (exactly 2,000 items) no more than once every six hours. The result is labeled synthetic and does not represent normal site traffic.
 
 `index.php` adds a branded, user-initiated web check for PHP shared hosting without CLI or cron. Copy `index.php`, `version.txt`, and the `assets/` directory into the site root, and the configured `config.php` into `.hostboy-private/`. The page identifies itself as the PHP checker and reads its visible version from `version.txt`; update that file when releasing a new checker version. Keep that directory protected by the supplied deny-all `.htaccess` file. The config returns 404 if requested directly and is loaded only by `index.php`.
 
